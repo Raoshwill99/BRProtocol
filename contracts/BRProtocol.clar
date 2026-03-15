@@ -1,36 +1,8 @@
 ;; Bitcoin Restaking Protocol (BRP)
-;; Stage 1: Restaking Vault Contract
-;; Handles sBTC deposits, withdrawals, and stake tracking
+;; Stage 2: AVS Registry Contract
+;; Protocols register as Actively Validated Services (AVS)
+;; and define their reward rates, min stake, and slashing rules
 
-;; ============================================================
-;; TRAITS
-;; ============================================================
-
-;; SIP-010 Fungible Token Trait (defined inline for portability)
-(define-trait sip-010-trait
-  (
-    ;; Transfer tokens
-    (transfer (uint principal principal (optional (buff 34))) (response bool uint))
-
-    ;; Get token name
-    (get-name () (response (string-ascii 32) uint))
-
-    ;; Get token symbol
-    (get-symbol () (response (string-ascii 32) uint))
-
-    ;; Get number of decimals
-    (get-decimals () (response uint uint))
-
-    ;; Get balance of a principal
-    (get-balance (principal) (response uint uint))
-
-    ;; Get total supply
-    (get-total-supply () (response uint uint))
-
-    ;; Get token URI
-    (get-token-uri () (response (optional (string-utf8 256)) uint))
-  )
-)
 ;; ============================================================
 ;; CONSTANTS
 ;; ============================================================
@@ -38,64 +10,88 @@
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant ERR-NOT-AUTHORIZED (err u100))
 (define-constant ERR-ZERO-AMOUNT (err u101))
-(define-constant ERR-INSUFFICIENT-BALANCE (err u102))
-(define-constant ERR-VAULT-PAUSED (err u103))
-(define-constant ERR-TRANSFER-FAILED (err u104))
+(define-constant ERR-AVS-NOT-FOUND (err u102))
+(define-constant ERR-AVS-ALREADY-EXISTS (err u103))
+(define-constant ERR-AVS-INACTIVE (err u104))
+(define-constant ERR-INVALID-REWARD-RATE (err u105))
+(define-constant ERR-REGISTRY-PAUSED (err u106))
+
+;; Maximum reward rate allowed: 50% (represented as 5000 basis points)
+(define-constant MAX-REWARD-RATE u5000)
 
 ;; ============================================================
 ;; DATA VARS
 ;; ============================================================
 
-;; Total sBTC deposited across all stakers
-(define-data-var total-staked uint u0)
+;; Auto-incrementing AVS ID counter
+(define-data-var avs-count uint u0)
 
 ;; Pause switch for emergency use
-(define-data-var vault-paused bool false)
+(define-data-var registry-paused bool false)
 
 ;; ============================================================
 ;; DATA MAPS
 ;; ============================================================
 
-;; Tracks each staker's deposited balance
-(define-map staker-balance
-  { staker: principal }
-  { amount: uint }
+;; Core AVS registry stores all registered services
+(define-map avs-registry
+  { avs-id: uint }
+  {
+    name: (string-ascii 64),
+    owner: principal,
+    reward-rate: uint,        ;; in basis points e.g. 500 = 5%
+    min-stake: uint,          ;; minimum sBTC required to delegate
+    slash-percentage: uint,   ;; % of stake slashed on misbehavior (basis points)
+    active: bool,
+    registered-block: uint,
+    total-delegated: uint     ;; total sBTC delegated to this AVS
+  }
 )
 
-;; Tracks deposit timestamp per staker (for future reward calculation)
-(define-map staker-deposit-block
-  { staker: principal }
-  { block: uint }
+;; Index to check if a principal already owns an AVS
+(define-map avs-owner-index
+  { owner: principal }
+  { avs-id: uint }
 )
 
 ;; ============================================================
 ;; READ-ONLY FUNCTIONS
 ;; ============================================================
 
-;; Get a staker's current balance
-(define-read-only (get-balance (staker principal))
-  (default-to
-    { amount: u0 }
-    (map-get? staker-balance { staker: staker })
+;; Get full AVS details by ID
+(define-read-only (get-avs (avs-id uint))
+  (map-get? avs-registry { avs-id: avs-id })
+)
+
+;; Get AVS ID owned by a principal
+(define-read-only (get-avs-by-owner (owner principal))
+  (map-get? avs-owner-index { owner: owner })
+)
+
+;; Get total number of registered AVS services
+(define-read-only (get-avs-count)
+  (var-get avs-count)
+)
+
+;; Check if an AVS is active
+(define-read-only (is-avs-active (avs-id uint))
+  (match (map-get? avs-registry { avs-id: avs-id })
+    avs (get active avs)
+    false
   )
 )
 
-;; Get total staked in the vault
-(define-read-only (get-total-staked)
-  (var-get total-staked)
-)
-
-;; Get the block at which staker deposited
-(define-read-only (get-deposit-block (staker principal))
-  (default-to
-    { block: u0 }
-    (map-get? staker-deposit-block { staker: staker })
+;; Get total sBTC delegated to a specific AVS
+(define-read-only (get-total-delegated (avs-id uint))
+  (match (map-get? avs-registry { avs-id: avs-id })
+    avs (get total-delegated avs)
+    u0
   )
 )
 
-;; Check if vault is paused
+;; Check if registry is paused
 (define-read-only (is-paused)
-  (var-get vault-paused)
+  (var-get registry-paused)
 )
 
 ;; ============================================================
@@ -107,80 +103,164 @@
   (is-eq tx-sender CONTRACT-OWNER)
 )
 
+;; Validate reward rate is within acceptable bounds
+(define-private (is-valid-reward-rate (rate uint))
+  (and (> rate u0) (<= rate MAX-REWARD-RATE))
+)
+
 ;; ============================================================
 ;; PUBLIC FUNCTIONS
 ;; ============================================================
 
-;; --- DEPOSIT ---
-;; User deposits sBTC into the restaking vault
-(define-public (deposit (token <sip-010-trait>) (amount uint))
+;; --- REGISTER AVS ---
+;; A protocol registers itself as an Actively Validated Service
+(define-public (register-avs
+  (name (string-ascii 64))
+  (reward-rate uint)
+  (min-stake uint)
+  (slash-percentage uint))
   (begin
-    ;; Vault must not be paused
-    (asserts! (not (var-get vault-paused)) ERR-VAULT-PAUSED)
+    ;; Registry must not be paused
+    (asserts! (not (var-get registry-paused)) ERR-REGISTRY-PAUSED)
 
-    ;; Amount must be greater than zero
-    (asserts! (> amount u0) ERR-ZERO-AMOUNT)
+    ;; Reward rate must be valid
+    (asserts! (is-valid-reward-rate reward-rate) ERR-INVALID-REWARD-RATE)
 
-    ;; Transfer sBTC from user to this contract
-    (match (contract-call? token transfer amount tx-sender (as-contract tx-sender) none)
-      success
-        (begin
-          ;; Update staker balance
-          (let ((current-balance (get amount (get-balance tx-sender))))
-            (map-set staker-balance
-              { staker: tx-sender }
-              { amount: (+ current-balance amount) }
-            )
-          )
+    ;; Slash percentage must be valid
+    (asserts! (and (> slash-percentage u0) (<= slash-percentage u10000)) ERR-ZERO-AMOUNT)
 
-          ;; Record deposit block
-          (map-set staker-deposit-block
-            { staker: tx-sender }
-            { block: block-height }
-          )
+    ;; Min stake must be greater than zero
+    (asserts! (> min-stake u0) ERR-ZERO-AMOUNT)
 
-          ;; Update total staked
-          (var-set total-staked (+ (var-get total-staked) amount))
+    ;; Caller must not already own an AVS
+    (asserts!
+      (is-none (map-get? avs-owner-index { owner: tx-sender }))
+      ERR-AVS-ALREADY-EXISTS
+    )
 
-          (ok true)
-        )
-      error ERR-TRANSFER-FAILED
+    ;; Increment AVS counter
+    (let ((new-id (+ (var-get avs-count) u1)))
+
+      ;; Register the AVS
+      (map-set avs-registry
+        { avs-id: new-id }
+        {
+          name: name,
+          owner: tx-sender,
+          reward-rate: reward-rate,
+          min-stake: min-stake,
+          slash-percentage: slash-percentage,
+          active: true,
+          registered-block: block-height,
+          total-delegated: u0
+        }
+      )
+
+      ;; Record owner index
+      (map-set avs-owner-index
+        { owner: tx-sender }
+        { avs-id: new-id }
+      )
+
+      ;; Update counter
+      (var-set avs-count new-id)
+
+      (ok new-id)
     )
   )
 )
 
-;; --- WITHDRAW ---
-;; User withdraws their sBTC from the vault
-(define-public (withdraw (token <sip-010-trait>) (amount uint))
-  (begin
-    ;; Vault must not be paused
-    (asserts! (not (var-get vault-paused)) ERR-VAULT-PAUSED)
+;; --- UPDATE AVS ---
+;; AVS owner updates reward rate or min stake
+(define-public (update-avs
+  (avs-id uint)
+  (new-reward-rate uint)
+  (new-min-stake uint))
+  (let ((avs (unwrap! (get-avs avs-id) ERR-AVS-NOT-FOUND)))
+    ;; Only AVS owner can update
+    (asserts! (is-eq tx-sender (get owner avs)) ERR-NOT-AUTHORIZED)
 
-    ;; Amount must be greater than zero
-    (asserts! (> amount u0) ERR-ZERO-AMOUNT)
+    ;; AVS must be active
+    (asserts! (get active avs) ERR-AVS-INACTIVE)
 
-    ;; Check staker has enough balance
-    (let ((current-balance (get amount (get-balance tx-sender))))
-      (asserts! (>= current-balance amount) ERR-INSUFFICIENT-BALANCE)
+    ;; Validate new reward rate
+    (asserts! (is-valid-reward-rate new-reward-rate) ERR-INVALID-REWARD-RATE)
 
-      ;; Transfer sBTC back to user
-      (match (as-contract (contract-call? token transfer amount tx-sender tx-sender none))
-        success
-          (begin
-            ;; Update staker balance
-            (map-set staker-balance
-              { staker: tx-sender }
-              { amount: (- current-balance amount) }
-            )
+    ;; Validate new min stake
+    (asserts! (> new-min-stake u0) ERR-ZERO-AMOUNT)
 
-            ;; Update total staked
-            (var-set total-staked (- (var-get total-staked) amount))
-
-            (ok true)
-          )
-        error ERR-TRANSFER-FAILED
-      )
+    ;; Apply updates
+    (map-set avs-registry
+      { avs-id: avs-id }
+      (merge avs {
+        reward-rate: new-reward-rate,
+        min-stake: new-min-stake
+      })
     )
+
+    (ok true)
+  )
+)
+
+;; --- DEACTIVATE AVS ---
+;; AVS owner deactivates their service
+(define-public (deactivate-avs (avs-id uint))
+  (let ((avs (unwrap! (get-avs avs-id) ERR-AVS-NOT-FOUND)))
+    ;; Only AVS owner can deactivate
+    (asserts! (is-eq tx-sender (get owner avs)) ERR-NOT-AUTHORIZED)
+
+    ;; AVS must currently be active
+    (asserts! (get active avs) ERR-AVS-INACTIVE)
+
+    ;; Set active to false
+    (map-set avs-registry
+      { avs-id: avs-id }
+      (merge avs { active: false })
+    )
+
+    (ok true)
+  )
+)
+
+;; --- REACTIVATE AVS ---
+;; AVS owner reactivates a previously deactivated service
+(define-public (reactivate-avs (avs-id uint))
+  (let ((avs (unwrap! (get-avs avs-id) ERR-AVS-NOT-FOUND)))
+    ;; Only AVS owner can reactivate
+    (asserts! (is-eq tx-sender (get owner avs)) ERR-NOT-AUTHORIZED)
+
+    ;; AVS must currently be inactive
+    (asserts! (not (get active avs)) ERR-AVS-INACTIVE)
+
+    ;; Set active to true
+    (map-set avs-registry
+      { avs-id: avs-id }
+      (merge avs { active: true })
+    )
+
+    (ok true)
+  )
+)
+
+;; --- UPDATE TOTAL DELEGATED ---
+;; Called by Delegation Manager when stake is delegated or removed
+;; Only contract owner (BRP system) can call this
+(define-public (update-total-delegated (avs-id uint) (amount uint) (is-add bool))
+  (let ((avs (unwrap! (get-avs avs-id) ERR-AVS-NOT-FOUND)))
+    ;; Only contract owner can update delegation totals
+    (asserts! (is-owner) ERR-NOT-AUTHORIZED)
+
+    ;; Update total delegated
+    (map-set avs-registry
+      { avs-id: avs-id }
+      (merge avs {
+        total-delegated: (if is-add
+          (+ (get total-delegated avs) amount)
+          (- (get total-delegated avs) amount))
+      })
+    )
+
+    (ok true)
   )
 )
 
@@ -188,20 +268,20 @@
 ;; ADMIN FUNCTIONS
 ;; ============================================================
 
-;; Pause the vault (emergency use only)
-(define-public (pause-vault)
+;; Pause the registry (emergency use only)
+(define-public (pause-registry)
   (begin
     (asserts! (is-owner) ERR-NOT-AUTHORIZED)
-    (var-set vault-paused true)
+    (var-set registry-paused true)
     (ok true)
   )
 )
 
-;; Unpause the vault
-(define-public (unpause-vault)
+;; Unpause the registry
+(define-public (unpause-registry)
   (begin
     (asserts! (is-owner) ERR-NOT-AUTHORIZED)
-    (var-set vault-paused false)
+    (var-set registry-paused false)
     (ok true)
   )
 )
