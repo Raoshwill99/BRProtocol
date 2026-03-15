@@ -18,6 +18,7 @@ Built for the Stacks Ecosystem Getting Started Grant Program.
 - [Milestones](#milestones)
 - [Getting Started](#getting-started)
 - [Testing](#testing)
+- [Changelog](#changelog)
 - [License](#license)
 
 ---
@@ -63,11 +64,11 @@ BRP is composed of 5 smart contracts, each handling a distinct layer of the prot
 ┌─────────────────────────────────────────────────────┐
 │                    BRP Architecture                  │
 ├─────────────────────────────────────────────────────┤
-│  Stage 1 │ Restaking Vault        │ sBTC in/out     │
-│  Stage 2 │ AVS Registry           │ Service marketplace │
-│  Stage 3 │ Delegation Manager     │ Stake → AVS routing │
-│  Stage 4 │ Reward Distributor     │ Multi-yield logic   │
-│  Stage 5 │ Slashing Contract      │ Penalty enforcement │
+│  Stage 1 │ Restaking Vault        │ sBTC in/out          │
+│  Stage 2 │ AVS Registry           │ Service marketplace  │
+│  Stage 3 │ Delegation Manager     │ Stake → AVS routing  │
+│  Stage 4 │ Reward Distributor     │ Multi-yield logic    │
+│  Stage 5 │ Slashing Contract      │ Penalty enforcement  │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -118,22 +119,75 @@ The foundation of BRP. Handles all sBTC deposits, withdrawals, and stake trackin
 
 ---
 
-### Stage 2 — AVS Registry
-**Status:** Coming in Stage 2
+### Stage 2 — AVS Registry ✅
+**File:** `contracts/avs-registry.clar`
+**Status:** Complete
+**Last updated:** Stage 2
+
+The service marketplace of BRP. Protocols register as Actively Validated Services (AVS) and define their reward rates, minimum stake requirements, and slashing rules.
+
+#### Key Features
+- Protocol registration with reward rate, min stake, and slash percentage
+- Basis points system for precise reward rate representation (500 = 5%)
+- MAX-REWARD-RATE cap (5000 basis points = 50%) prevents unrealistic promises
+- Owner index prevents one principal registering multiple AVS services
+- AVS update, deactivation, and reactivation by service owner
+- Total delegated TVL tracking per AVS updated by Delegation Manager
+- Emergency pause/unpause by contract owner
+
+#### Functions
+
+| Function | Type | Description |
+|---|---|---|
+| `register-avs` | public | Register a protocol as an AVS service |
+| `update-avs` | public | Update reward rate or min stake |
+| `deactivate-avs` | public (owner) | Deactivate an AVS service |
+| `reactivate-avs` | public (owner) | Reactivate a previously deactivated AVS |
+| `update-total-delegated` | public (system) | Update TVL delegated to an AVS |
+| `get-avs` | read-only | Get full AVS details by ID |
+| `get-avs-by-owner` | read-only | Get AVS ID owned by a principal |
+| `get-avs-count` | read-only | Get total number of registered AVS services |
+| `get-total-delegated` | read-only | Get total sBTC delegated to a specific AVS |
+| `is-avs-active` | read-only | Check if an AVS is currently active |
+| `is-paused` | read-only | Check if registry is paused |
+| `pause-registry` | public (owner) | Emergency pause |
+| `unpause-registry` | public (owner) | Resume registry operations |
+
+#### Error Codes
+
+| Code | Constant | Meaning |
+|---|---|---|
+| u100 | ERR-NOT-AUTHORIZED | Caller is not authorized |
+| u101 | ERR-ZERO-AMOUNT | Amount or rate is zero or invalid |
+| u102 | ERR-AVS-NOT-FOUND | AVS ID does not exist |
+| u103 | ERR-AVS-ALREADY-EXISTS | Caller already owns a registered AVS |
+| u104 | ERR-AVS-INACTIVE | AVS is not currently active |
+| u105 | ERR-INVALID-REWARD-RATE | Reward rate exceeds maximum allowed |
+| u106 | ERR-REGISTRY-PAUSED | Registry is currently paused |
+
+#### Design Decisions
+- Reward rates use **basis points** rather than percentages for precision. 500 = 5%, 1000 = 10%, 5000 = 50% (maximum allowed).
+- **MAX-REWARD-RATE** is enforced at registration and update to prevent protocols from advertising unsustainable yields that could mislead stakers.
+- **Owner index** ensures one principal can only own one AVS at a time, preventing registry spam and Sybil-style manipulation.
+- **update-total-delegated** is a system-only function callable exclusively by the contract owner (BRP system). The Delegation Manager calls this whenever stake is delegated or removed, keeping per-AVS TVL accurate.
+- Slash percentage is defined at registration so stakers can assess risk before delegating — full transparency before capital commitment.
 
 ---
 
 ### Stage 3 — Delegation Manager
+**File:** `contracts/delegation-manager.clar`
 **Status:** Coming in Stage 3
 
 ---
 
 ### Stage 4 — Reward Distributor
+**File:** `contracts/reward-distributor.clar`
 **Status:** Coming in Stage 4
 
 ---
 
 ### Stage 5 — Slashing Contract
+**File:** `contracts/slashing-contract.clar`
 **Status:** Coming in Stage 5
 
 ---
@@ -142,8 +196,8 @@ The foundation of BRP. Handles all sBTC deposits, withdrawals, and stake trackin
 
 | Milestone | Deliverable | Timeline | Status |
 |---|---|---|---|
-| 1 | Protocol architecture + Restaking Vault contract | Weeks 1–3 | ✅ In Progress |
-| 2 | AVS Registry & Security Marketplace | Weeks 4–5 | 🔜 Upcoming |
+| 1 | Protocol architecture + Restaking Vault contract | Weeks 1–3 | ✅ Complete |
+| 2 | AVS Registry & Security Marketplace | Weeks 4–5 | ✅ Complete |
 | 3 | Delegation Manager | Weeks 6–7 | 🔜 Upcoming |
 | 4 | Reward Distributor | Weeks 8–9 | 🔜 Upcoming |
 | 5 | Slashing Contract + Testnet Deployment | Weeks 10–12 | 🔜 Upcoming |
@@ -172,12 +226,13 @@ clarinet integrate
 bitcoin-restaking-protocol/
 ├── contracts/
 │   ├── restaking-vault.clar        # Stage 1 ✅
-│   ├── avs-registry.clar           # Stage 2 🔜
+│   ├── avs-registry.clar           # Stage 2 ✅
 │   ├── delegation-manager.clar     # Stage 3 🔜
 │   ├── reward-distributor.clar     # Stage 4 🔜
 │   └── slashing-contract.clar      # Stage 5 🔜
 ├── tests/
-│   └── restaking-vault_test.ts     # Stage 1 tests
+│   ├── restaking-vault_test.ts     # Stage 1 tests
+│   └── avs-registry_test.ts        # Stage 2 tests
 ├── settings/
 │   └── Devnet.toml
 ├── Clarinet.toml
@@ -194,11 +249,23 @@ clarinet test
 
 # Run specific contract tests
 clarinet test tests/restaking-vault_test.ts
+clarinet test tests/avs-registry_test.ts
 ```
 
 ---
 
 ## Changelog
+
+### Stage 2 — AVS Registry
+- Implemented AVS registration with reward rate, min stake, and slash percentage
+- Added basis points system for precise reward rate representation
+- Enforced MAX-REWARD-RATE cap at 5000 basis points (50%)
+- Added owner index to prevent duplicate AVS registration per principal
+- Implemented update-avs for rate and min stake adjustments post-registration
+- Implemented deactivate-avs and reactivate-avs for service lifecycle management
+- Added update-total-delegated as system-only function for TVL tracking
+- Added emergency pause/unpause matching vault pattern
+- Defined full error code system (u100–u106)
 
 ### Stage 1 — Restaking Vault
 - Initialized project repository
